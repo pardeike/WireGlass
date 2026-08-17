@@ -1,0 +1,162 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/pardeike/wireglass/transport/wgconfig"
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+type Session struct {
+	device         *device.Device
+	netstack       *netstack.Net
+	localAddresses []netip.Addr
+
+	closeOnce sync.Once
+}
+
+type Status struct {
+	Running            bool   `json:"running"`
+	HandshakeCompleted bool   `json:"handshakeCompleted"`
+	LastHandshakeUnix  int64  `json:"lastHandshakeUnix,omitempty"`
+	ReceivedBytes      uint64 `json:"receivedBytes"`
+	TransmittedBytes   uint64 `json:"transmittedBytes"`
+}
+
+func Start(payload []byte) (*Session, error) {
+	config, err := wgconfig.Parse(payload)
+	clear(payload)
+	if err != nil {
+		return nil, errors.New("WireGuard configuration rejected")
+	}
+	defer config.ClearSecrets()
+	resolutionContext, cancelResolution := context.WithTimeout(context.Background(), 10*time.Second)
+	resolveError := config.ResolveEndpoint(resolutionContext)
+	cancelResolution()
+	if resolveError != nil {
+		return nil, errors.New("WireGuard endpoint hostname could not be resolved")
+	}
+
+	tunDevice, privateNet, err := netstack.CreateNetTUN(
+		config.LocalAddresses,
+		config.DNSServers,
+		config.MTU,
+	)
+	if err != nil {
+		return nil, errors.New("userspace network stack could not start")
+	}
+
+	wireGuardDevice := device.NewDevice(
+		tunDevice,
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelSilent, ""),
+	)
+	uapi := config.UAPI()
+	setError := wireGuardDevice.IpcSetOperation(bytes.NewReader(uapi))
+	clear(uapi)
+	if setError != nil {
+		wireGuardDevice.Close()
+		return nil, errors.New("WireGuard device rejected its configuration")
+	}
+	if err := wireGuardDevice.Up(); err != nil {
+		wireGuardDevice.Close()
+		return nil, errors.New("WireGuard UDP transport could not start")
+	}
+
+	return &Session{
+		device:         wireGuardDevice,
+		netstack:       privateNet,
+		localAddresses: append([]netip.Addr(nil), config.LocalAddresses...),
+	}, nil
+}
+
+func (session *Session) Close() {
+	session.closeOnce.Do(func() {
+		session.device.Close()
+	})
+}
+
+func (session *Session) Status() (Status, error) {
+	status := Status{Running: true}
+	writer := statusWriter{status: &status}
+	if err := session.device.IpcGetOperation(&writer); err != nil {
+		return Status{}, errors.New("WireGuard status unavailable")
+	}
+	status.HandshakeCompleted = status.LastHandshakeUnix > 0
+	return status, nil
+}
+
+func (session *Session) Resolve(address string) (netip.Addr, error) {
+	if parsed, err := netip.ParseAddr(address); err == nil {
+		return parsed, nil
+	}
+	results, err := session.netstack.LookupHost(address)
+	if err != nil || len(results) == 0 {
+		return netip.Addr{}, errors.New("host could not be resolved through the private stack")
+	}
+	for _, result := range results {
+		if parsed, err := netip.ParseAddr(result); err == nil {
+			return parsed, nil
+		}
+	}
+	return netip.Addr{}, errors.New("host resolution returned no usable address")
+}
+
+func (session *Session) PacketConnection(remote netip.Addr) (net.PacketConn, error) {
+	var local netip.Addr
+	for _, candidate := range session.localAddresses {
+		if candidate.Is4() == remote.Is4() {
+			local = candidate
+			break
+		}
+	}
+	if !local.IsValid() {
+		return nil, errors.New("the tunnel has no address matching the host")
+	}
+	return session.netstack.ListenUDP(&net.UDPAddr{IP: local.AsSlice(), Port: 0})
+}
+
+type statusWriter struct {
+	status *Status
+}
+
+func (writer *statusWriter) Write(payload []byte) (int, error) {
+	length := len(payload)
+	defer clear(payload)
+	for len(payload) > 0 {
+		line, remaining, _ := bytes.Cut(payload, []byte{'\n'})
+		payload = remaining
+		key, value, found := bytes.Cut(line, []byte{'='})
+		if !found {
+			continue
+		}
+		switch {
+		case bytes.Equal(key, []byte("last_handshake_time_sec")):
+			writer.status.LastHandshakeUnix, _ = strconv.ParseInt(string(value), 10, 64)
+		case bytes.Equal(key, []byte("rx_bytes")):
+			writer.status.ReceivedBytes, _ = strconv.ParseUint(string(value), 10, 64)
+		case bytes.Equal(key, []byte("tx_bytes")):
+			writer.status.TransmittedBytes, _ = strconv.ParseUint(string(value), 10, 64)
+		}
+	}
+	return length, nil
+}
+
+var _ io.Writer = (*statusWriter)(nil)
+
+func (status Status) HandshakeAge(now time.Time) time.Duration {
+	if status.LastHandshakeUnix == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(status.LastHandshakeUnix, 0))
+}
