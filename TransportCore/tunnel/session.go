@@ -126,6 +126,11 @@ func (session *Session) PacketConnection(remote netip.Addr) (net.PacketConn, err
 	return session.netstack.ListenUDP(&net.UDPAddr{IP: local.AsSlice(), Port: 0})
 }
 
+// DialContext opens a TCP connection inside this session's userspace tunnel.
+func (session *Session) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return session.netstack.DialContext(ctx, network, address)
+}
+
 type statusWriter struct {
 	status *Status
 }
