@@ -80,6 +80,18 @@ func Start(payload []byte) (*Session, error) {
 	}, nil
 }
 
+// Rebind replaces the device's UDP socket and sends a keepalive with the current keypair.
+// iOS may reclaim a suspended app's sockets. A rebound device keeps its peer session, so
+// traffic resumes without a new handshake while the keypair is valid, and the peer learns a
+// changed endpoint from the first authenticated packet.
+func (session *Session) Rebind() error {
+	if err := session.device.BindUpdate(); err != nil {
+		return errors.New("WireGuard UDP transport could not be replaced")
+	}
+	session.device.SendKeepalivesToPeersWithCurrentKeypair()
+	return nil
+}
+
 func (session *Session) Close() {
 	session.closeOnce.Do(func() {
 		session.device.Close()
