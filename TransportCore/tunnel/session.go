@@ -21,6 +21,7 @@ type Session struct {
 	device         *device.Device
 	netstack       *netstack.Net
 	localAddresses []netip.Addr
+	peerKey        device.NoisePublicKey
 
 	closeOnce sync.Once
 }
@@ -77,7 +78,19 @@ func Start(payload []byte) (*Session, error) {
 		device:         wireGuardDevice,
 		netstack:       privateNet,
 		localAddresses: append([]netip.Addr(nil), config.LocalAddresses...),
+		peerKey:        device.NoisePublicKey(config.PeerPublicKey),
 	}, nil
+}
+
+// Initiate sends a handshake initiation to the peer now. WireGuard otherwise waits for the
+// first packet to send, and repeats a lost initiation only after 5 s; a caller that initiates
+// at start can bound the wait and replace the device if no response arrives.
+func (session *Session) Initiate() error {
+	peer := session.device.LookupPeer(session.peerKey)
+	if peer == nil {
+		return errors.New("WireGuard peer is not configured")
+	}
+	return peer.SendHandshakeInitiation(false)
 }
 
 // Rebind replaces the device's UDP socket and sends a keepalive with the current keypair.
