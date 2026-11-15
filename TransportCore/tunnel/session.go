@@ -105,6 +105,23 @@ func (session *Session) Rebind() error {
 	return nil
 }
 
+// Renew replaces the device's UDP socket, drops the session keys and sends a handshake
+// initiation now. Use it after a suspension that outlived the keys (REJECT_AFTER_TIME, 180 s).
+// The thawed app's first packets have usually spent wireguard-go's one initiation per 5 s on
+// the socket iOS reclaimed. ExpireCurrentKeypairs clears that limit. The device and its
+// netstack stay, so connections through the tunnel continue after the handshake.
+func (session *Session) Renew() error {
+	if err := session.device.BindUpdate(); err != nil {
+		return errors.New("WireGuard UDP transport could not be replaced")
+	}
+	peer := session.device.LookupPeer(session.peerKey)
+	if peer == nil {
+		return errors.New("WireGuard peer is not configured")
+	}
+	peer.ExpireCurrentKeypairs()
+	return peer.SendHandshakeInitiation(false)
+}
+
 func (session *Session) Close() {
 	session.closeOnce.Do(func() {
 		session.device.Close()
