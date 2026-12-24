@@ -208,3 +208,57 @@ func TestRenewRecoversExpiredKeysWithAWaitingPacketAtOnce(t *testing.T) {
 		t.Fatalf("the connection did not continue after a second renewal: %q", got)
 	}
 }
+
+// The home got a new address while the session was parked. The first renewal looks it up, and the
+// next one reaches the peer. The connection continues.
+func TestRenewFindsAPeerWhoseAddressChanged(t *testing.T) {
+	peerPrivate, peerPublic := testKeypair(t)
+	clientPrivate, clientPublic := testKeypair(t)
+	endpoint := fmt.Sprintf("127.0.0.1:%d", startEchoPeer(t, peerPrivate, clientPublic))
+	session, err := Start([]byte(fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.9.0.2/32\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.0.1/32\nEndpoint = %s\n",
+		base64.StdEncoding.EncodeToString(clientPrivate), base64.StdEncoding.EncodeToString(peerPublic), endpoint)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(session.Close)
+	connection, err := session.PacketConnection(netip.MustParseAddr("10.9.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	nobody, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nobody.Close()
+	if err := session.device.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n",
+		hex.EncodeToString(peerPublic), nobody.LocalAddr())); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Renew(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		configuration, err := session.device.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(configuration, "endpoint="+endpoint+"\n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the renewal did not look the peer's address up again")
+		}
+	}
+	if err := session.Renew(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.WriteTo([]byte("after"), &net.UDPAddr{IP: net.IPv4(10, 9, 0, 1), Port: 7000}); err != nil {
+		t.Fatal(err)
+	}
+	connection.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buffer := make([]byte, 64)
+	if count, _, err := connection.ReadFrom(buffer); err != nil || string(buffer[:count]) != "after" {
+		t.Fatalf("no traffic to the new address: %q %v", buffer[:count], err)
+	}
+}

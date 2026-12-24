@@ -3,7 +3,9 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -22,6 +24,7 @@ type Session struct {
 	netstack       *netstack.Net
 	localAddresses []netip.Addr
 	peerKey        device.NoisePublicKey
+	endpoint       string // host and port as configured, before the lookup
 
 	closeOnce sync.Once
 }
@@ -41,6 +44,7 @@ func Start(payload []byte) (*Session, error) {
 		return nil, errors.New("WireGuard configuration rejected")
 	}
 	defer config.ClearSecrets()
+	endpoint := config.Endpoint
 	resolutionContext, cancelResolution := context.WithTimeout(context.Background(), 10*time.Second)
 	resolveError := config.ResolveEndpoint(resolutionContext)
 	cancelResolution()
@@ -79,6 +83,7 @@ func Start(payload []byte) (*Session, error) {
 		netstack:       privateNet,
 		localAddresses: append([]netip.Addr(nil), config.LocalAddresses...),
 		peerKey:        device.NoisePublicKey(config.PeerPublicKey),
+		endpoint:       endpoint,
 	}, nil
 }
 
@@ -110,6 +115,8 @@ func (session *Session) Rebind() error {
 // The thawed app's first packets have usually spent wireguard-go's one initiation per 5 s on
 // the socket iOS reclaimed. ExpireCurrentKeypairs clears that limit. The device and its
 // netstack stay, so connections through the tunnel continue after the handshake.
+// The peer's address can have changed since Start. Renew looks its host name up again meanwhile,
+// and the next renewal goes to the new address.
 func (session *Session) Renew() error {
 	if err := session.device.BindUpdate(); err != nil {
 		return errors.New("WireGuard UDP transport could not be replaced")
@@ -119,7 +126,21 @@ func (session *Session) Renew() error {
 		return errors.New("WireGuard peer is not configured")
 	}
 	peer.ExpireCurrentKeypairs()
+	go session.refreshEndpoint()
 	return peer.SendHandshakeInitiation(false)
+}
+
+// refreshEndpoint sends to the current address of the peer's configured host name. A failed lookup
+// or a closed device changes nothing.
+func (session *Session) refreshEndpoint() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	config := wgconfig.Config{Endpoint: session.endpoint}
+	if config.ResolveEndpoint(ctx) != nil {
+		return
+	}
+	_ = session.device.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n",
+		hex.EncodeToString(session.peerKey[:]), config.Endpoint))
 }
 
 func (session *Session) Close() {
