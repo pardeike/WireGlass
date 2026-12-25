@@ -250,6 +250,9 @@ func TestRenewFindsAPeerWhoseAddressChanged(t *testing.T) {
 			t.Fatal("the renewal did not look the peer's address up again")
 		}
 	}
+	// If the lookup was faster than the first initiation, that initiation already went to the peer.
+	// The peer accepts one initiation per 20 ms, so the test stays clear of that.
+	time.Sleep(50 * time.Millisecond)
 	if err := session.Renew(); err != nil {
 		t.Fatal(err)
 	}
